@@ -92,6 +92,18 @@ struct proc {
   int xstate;                  // Exit status to be returned to parent's wait
   int pid;                     // Process ID
 
+  // Related to scheduling
+  int tickets_curr;            // Current amount of lottery tickets held
+  int tickets_og;              // Original amount of lottery tickets held
+  int total_slices;            // Total number of time slices scheduled to this process
+  int slices_given;            // Number of time slices this process was given in last round of scheduling
+  int slices_used;             // Number of time slices this process has used after last round of scheduling
+  int q;                       // The queue the process currently is in
+  int q_sched;                 // The queue the process was in at the time of the last scheduling
+  
+  struct proc* next;           // The next element in queue
+  struct proc* prev;           // The previous element in queue
+
   // wait_lock must be held when using this:
   struct proc *parent;         // Parent process
 

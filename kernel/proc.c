@@ -5,6 +5,13 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "pstat.h"
+#include "queue.h"
+
+uint sch_ticks;   // Time after last queue bump
+
+uint32 rnd;
+struct spinlock rnd_lock;
 
 struct cpu cpus[NCPU];
 
@@ -25,6 +32,22 @@ extern char trampoline[]; // trampoline.S
 // memory model when using p->parent.
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
+
+// All alive processes are either running
+// Or in one of q1 and q2
+// When a process transitions from running to unused/zombie,
+// It is not allowed back into the queue
+struct queue q1, q2;
+
+void
+initq() {
+    initlock(&q1.lock, "q1");
+    initlock(&q2.lock, "q2");
+    q1.head = NULLPTR;
+    q1.tail = NULLPTR;
+    q2.head = NULLPTR;
+    q2.tail = NULLPTR;
+}
 
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
@@ -55,6 +78,13 @@ procinit(void)
       initlock(&p->lock, "proc");
       p->state = UNUSED;
       p->kstack = KSTACK((int) (p - proc));
+      p->total_slices = 0;
+      p->slices_given = 0;
+      p->slices_used = 0;
+      
+      p->q = 0;
+      p->prev = NULLPTR;
+      p->next = NULLPTR;
   }
 }
 
@@ -146,6 +176,21 @@ found:
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 
+  // Initializing scheduler variables
+  p->tickets_curr = DEFAULT_TICKET_COUNT;
+  p->tickets_og = DEFAULT_TICKET_COUNT;
+  p->slices_given = 0;
+  p->slices_used = 0;
+  p->total_slices = 0;
+
+  p->q = 1;
+  p->prev = NULLPTR;
+  p->next = NULLPTR;
+
+  acquire(&q1.lock);
+  enq(&q1, p);
+  release(&q1.lock);
+
   return p;
 }
 
@@ -169,6 +214,16 @@ freeproc(struct proc *p)
   p->killed = 0;
   p->xstate = 0;
   p->state = UNUSED;
+
+  p->tickets_curr = 0;
+  p->tickets_og = 0;
+  p->slices_given = 0;
+  p->slices_used = 0;
+  p->total_slices = 0;
+
+  p->q = 0;
+  p->prev = NULLPTR;
+  p->next = NULLPTR;
 }
 
 // Create a user page table for a given process, with no user memory,
@@ -318,7 +373,13 @@ fork(void)
   np->parent = p;
   release(&wait_lock);
 
+  acquire(&p->lock);
+  int parent_tickets = p->tickets_og;
+  release(&p->lock);
+
   acquire(&np->lock);
+  np->tickets_og = parent_tickets;
+  np->tickets_curr = parent_tickets;
   np->state = RUNNABLE;
   release(&np->lock);
 
@@ -434,6 +495,87 @@ wait(uint64 addr)
   }
 }
 
+// Moves a process to the upper or lower queue
+// based on how the process exited
+void
+migrate_q(struct proc *p) {
+  if(p->state == ZOMBIE || p->state == UNUSED)
+    return;
+  // printf("pid = %d, queue = %d, used = %d, given = %d\n", p->pid, p->q, p->slices_used, p->slices_given);
+
+  // Was boosted while running
+  if(p->q_sched == 2 && p->q == 1 && p->state == RUNNABLE) {
+    p->q = 1;
+
+    acquire(&q1.lock);
+    enq(&q1, p);
+    release(&q1.lock);
+  }
+
+  // Consumed all time slices
+  else if(p->slices_given && p->slices_used >= p->slices_given) {
+    p->slices_given = 0;
+    p->slices_used = 0;
+    p->q = 2;
+
+    acquire(&q2.lock);
+    enq(&q2, p);
+    release(&q2.lock);
+  }
+
+  // Voluntarily left
+  else if(p->slices_used < p->slices_given && p->state != RUNNABLE) {
+    p->q = 1;
+
+    acquire(&q1.lock);
+    enq(&q1, p);
+    release(&q1.lock);
+  }
+
+  else if(p->q == 1) {
+    acquire(&q1.lock);
+    enq(&q1, p);
+    release(&q1.lock);
+  }
+
+  else if(p->q == 2) {
+    acquire(&q2.lock);
+    enq(&q2, p);
+    release(&q2.lock);
+  }
+}
+
+// Total number of tickets currently held by
+// all runnable processes in queue 1
+int
+total_ticket_count() {
+  struct proc *p;
+  int count = 0, flag = 0;
+
+  for(p = q1.head; p != NULLPTR; p = p->next) {
+    acquire(&p->lock);
+    if(p->state == RUNNABLE) {
+      count += p->tickets_curr;
+      flag = 1;
+    }
+    release(&p->lock);
+  }
+  if(!flag) return -1;
+  return count;
+}
+
+// ? Maybe use queues?
+void
+reset_ticket_count() {
+  struct proc *p;
+  for(p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if(p->state == RUNNABLE)
+      p->tickets_curr = p->tickets_og;
+    release(&p->lock);
+  }
+}
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -452,22 +594,84 @@ scheduler(void)
     // Avoid deadlock by ensuring that devices can interrupt.
     intr_on();
 
-    for(p = proc; p < &proc[NPROC]; p++) {
+    // Lottery scheduling on upper queue
+    acquire(&q1.lock);
+    int total = total_ticket_count();
+    if(!total) {
+      release(&q1.lock);
+      reset_ticket_count();
+      acquire(&q1.lock);
+      total = total_ticket_count();
+    }
+
+    if(total <= 0) {
+      release(&q1.lock);
+      goto round_robin;
+    }
+
+    int flag = 0;
+    int count = 0, num = gen_rnd() % total + 1;
+
+    for(p = q1.head; p != NULLPTR; p = p->next) {
       acquire(&p->lock);
-      if(p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
+
+      if(p->state == RUNNABLE)
+        count += p->tickets_curr;
+
+      if(count >= num) {
+        flag = 1;
+
+        p->slices_used = 0;
+        p->slices_given = TIME_LIMIT_1;
+        p->q_sched = 1;
+        remq(&q1, p);
+        release(&q1.lock);
+
+        // while(p->state == RUNNABLE && p->slices_given > p->slices_used) {
         p->state = RUNNING;
         c->proc = p;
         swtch(&c->context, &p->context);
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
         c->proc = 0;
+        // }
+
+        migrate_q(p);
+      }
+
+      release(&p->lock);
+      if(flag) break;
+    }
+    if(flag) continue;
+    release(&q1.lock);
+
+  round_robin:
+    // Round-robin on lower queue
+    acquire(&q2.lock);
+    flag = 0;
+
+    for(p = q2.head; p != NULLPTR; p = p->next) {
+      acquire(&p->lock);
+      if(p->state == RUNNABLE) {
+        flag = 1;
+
+        p->slices_used = 0;
+        p->slices_given = TIME_LIMIT_2;
+        p->q_sched = 2;
+        remq(&q2, p);
+        release(&q2.lock);
+
+        // while(p->state == RUNNABLE && p->slices_given > p->slices_used) {
+        p->state = RUNNING;
+        c->proc = p;
+        swtch(&c->context, &p->context);
+        c->proc = 0;
+        // }
+
+        migrate_q(p);
       }
       release(&p->lock);
+      if(flag) break;
     }
+    if(!flag) release(&q2.lock);
   }
 }
 
@@ -504,6 +708,12 @@ yield(void)
 {
   struct proc *p = myproc();
   acquire(&p->lock);
+
+  if(p->slices_used < p->slices_given) {
+    release(&p->lock);
+    return;
+  }
+
   p->state = RUNNABLE;
   sched();
   release(&p->lock);
@@ -679,5 +889,85 @@ procdump(void)
       state = "???";
     printf("%d %s %s", p->pid, state, p->name);
     printf("\n");
+  }
+}
+
+// For each running process,
+// Increments total consumed slices, and
+// Decrements remaining slices
+void
+tick_proc_update() {
+  // printf("Clock\n");
+  struct proc *p;
+  for(p=proc; p<&proc[NPROC]; p++) {
+    acquire(&p->lock);
+
+    if(p->state == RUNNING) {
+      p->total_slices++;
+      p->slices_used++;
+      if(p->q_sched == 1)
+        p->tickets_curr = MAX(0, (p->tickets_curr - 1));
+    }
+
+    release(&p->lock);
+  }
+}
+
+// Move each process from queue 2 to queue 1
+void
+boost_q() {
+  struct proc* p;
+  acquire(&q1.lock);
+  acquire(&q2.lock);
+
+  while(q2.head != NULLPTR) {
+    p = q2.head;
+    p->q = 1;
+    deq(&q2);
+    enq(&q1, p);
+  }
+
+  release(&q1.lock);
+  release(&q2.lock);
+
+  for(p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if(p->state == RUNNING) p->q = 1;
+    release(&p->lock);
+  }
+}
+
+// Initializes the rnd variable
+void
+init_rnd() {
+  rnd = 777;
+  initlock(&rnd_lock, "Random");
+}
+
+// Generates random number
+int
+gen_rnd() {
+  acquire(&rnd_lock);
+  rnd = rnd * 1664525 + 1013904223;
+  uint32 retval = rnd >> 16;
+  release(&rnd_lock);
+  return retval;
+}
+
+// Populates a pstat with necessary information
+void
+populate_pstat(struct pstat *stat) {
+  int i;
+  for(i = 0; i < NPROC; i++) {
+    acquire(&(proc[i].lock));
+
+    stat->pid[i] = proc[i].pid;
+    stat->inuse[i] = (proc[i].state == RUNNABLE || proc[i].state == RUNNING);
+    stat->inQ[i] = proc[i].q;
+    stat->tickets_original[i] = proc[i].tickets_og;
+    stat->tickets_current[i] = proc[i].tickets_curr;
+    stat->time_slices[i] = proc[i].total_slices;
+
+    release(&(proc[i].lock));
   }
 }

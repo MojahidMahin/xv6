@@ -8,6 +8,7 @@ struct spinlock;
 struct sleeplock;
 struct stat;
 struct superblock;
+struct pstat;
 
 // bio.c
 void            binit(void);
@@ -82,6 +83,7 @@ void            panic(char*) __attribute__((noreturn));
 void            printfinit(void);
 
 // proc.c
+extern uint sch_ticks;
 int             cpuid(void);
 void            exit(int);
 int             fork(void);
@@ -106,6 +108,12 @@ void            yield(void);
 int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
 int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
 void            procdump(void);
+void            tick_proc_update(void);
+void            boost_q(void);
+void            init_rnd(void);
+int             gen_rnd(void);
+void            populate_pstat(struct pstat *);
+void            initq(void);
 
 // swtch.S
 void            swtch(struct context*, struct context*);
